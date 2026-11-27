@@ -3000,6 +3000,11 @@ class Firms(Agent):
             return {}
         if bought.ndim != 2 or bought.size == 0:
             return {}
+        import os as _os
+        # Opt-in (FIRM_INTENSITY_SINGLE_COMPOUND=1): see the note in write() below.
+        single_compound = _os.environ.get("FIRM_INTENSITY_SINGLE_COMPOUND") == "1"
+        if not hasattr(self, "_intensity_last_written"):
+            self._intensity_last_written: dict[tuple[int, int], float] = {}
         excluded = {(int(i), int(j)) for (i, j) in (exclude_pairs or set())}
         base_matrix = self.base_intermediate_inputs_productivity_matrix
         industry_idx = np.asarray(self.states["Industry"])
@@ -3028,7 +3033,8 @@ class Firms(Agent):
             if not np.isfinite(desired) or desired <= 0.0:
                 desired = realised / max_step  # walk a zero target down
             step = float(min(max(desired / realised, 1.0 / max_step), max_step))
-            mult = float(self._firm_intensity_multiplier.get((i, k), 1.0)) * step
+            mult_old = float(self._firm_intensity_multiplier.get((i, k), 1.0))
+            mult = mult_old * step
             mult = float(min(max(mult, 1e-3), 1e3))
             if max_multiplier is not None and max_multiplier > 0.0 and mult > max_multiplier:
                 mult = float(max_multiplier)
@@ -3037,7 +3043,20 @@ class Firms(Agent):
             current = float(base_matrix[k, i])
             if not np.isfinite(current) or current <= 0.0:
                 return
-            base_matrix[k, i] = current / mult
+            # The stored multiplier is cumulative and meant for a coefficient that ``link``
+            # rewrote this milestone. Where ``link`` did not touch the pair (e.g. ON services'
+            # gas), the coefficient still carries last call's multiplier, and dividing it by
+            # the cumulative one again compounds every correction twice: the coefficient
+            # cycles around a smooth target (the 2045Q1 ON services gas shortfall in the BDA
+            # Reference). Opt-in fix (FIRM_INTENSITY_SINGLE_COMPOUND=1): in that case apply
+            # only this call's change in the multiplier.
+            new_base = current / mult
+            last = self._intensity_last_written.get((i, k))
+            if (single_compound and last is not None and mult_old > 0.0
+                    and np.isclose(current, last, rtol=1e-12, atol=0.0)):
+                new_base = current * mult_old / mult
+            base_matrix[k, i] = new_base
+            self._intensity_last_written[(i, k)] = float(new_base)
             self._linkage_owned_pairs.setdefault("intermediate_tech_multipliers", set()).add((i, k))
             if multipliers is not None:
                 multipliers[firms_i, k] = 1.0
