@@ -102,6 +102,37 @@ def _weighted_effective_coefficient(
     return float(base_coeff) * mean_mult
 
 
+def _intensity_trace(firms, stage: str, i: int, k: int, **values) -> None:
+    """Diagnostic (2026-11-26): append one row per traced (province, industry, good) write.
+
+    Enabled by FIRM_INTENSITY_TRACE="CAN_ON:O:B06,..." and FIRM_INTENSITY_TRACE_CSV=<path>.
+    Reads only; never changes model state.
+    """
+    import os
+    spec = os.environ.get("FIRM_INTENSITY_TRACE")
+    path = os.environ.get("FIRM_INTENSITY_TRACE_CSV")
+    if not spec or not path:
+        return
+    name = getattr(firms, "_trace_name", "")
+    try:
+        key = f"{name}:{firms.industries[i]}:{firms.industries[k]}"
+    except Exception:  # noqa: BLE001
+        return
+    if key not in {s.strip() for s in spec.split(",")}:
+        return
+    try:
+        t = len(firms.ts.historic("production"))
+    except Exception:  # noqa: BLE001
+        t = -1
+    import csv
+    new = not os.path.exists(path)
+    with open(path, "a", newline="") as fh:
+        w = csv.writer(fh)
+        if new:
+            w.writerow(["t", "stage", "key", "values"])
+        w.writerow([t, stage, key, ";".join(f"{a}={float(b):.6g}" for a, b in values.items())])
+
+
 def _intensity_target_productivity(
     baseline_eff: float,
     anchor_intensity: float,
@@ -924,7 +955,7 @@ class Firms(Agent):
         self.ts.limiting_intermediate_inputs.append(limiting)
         self.ts.limiting_capital_inputs.append(
             self.functions["production"].compute_limiting_capital_inputs_stock(
-                capital_inputs_productivity_matrix=self.get_effective_capital_coefficients(),
+                capital_inputs_productivity_matrix=self._capital_coefficients_for_limit(),
                 capital_inputs_stock=self.ts.current("capital_inputs_stock"),
                 capital_inputs_utilisation_rate=self.capital_inputs_utilisation_rate,
                 goods_criticality_matrix=self.goods_criticality_matrix,
@@ -1283,11 +1314,28 @@ class Firms(Agent):
         Returns:
             np.ndarray: Desired labor inputs for each firm
         """
-        return self.functions["desired_labour"].compute_desired_labour(
+        desired = self.functions["desired_labour"].compute_desired_labour(
             current_target_production=self.ts.current("target_production"),
             current_limiting_intermediate_inputs=self.ts.current("limiting_intermediate_inputs"),
             current_limiting_capital_inputs=self.ts.current("limiting_capital_inputs"),
         )
+        # Opt-in (LABOUR_DEMAND_USES_TFP=1): production scales labour by TFP
+        # (compute_production: effective labour = labour inputs x TFP), so the labour a
+        # firm needs for its target is target / TFP. Off by default: firms hire for the
+        # full target and a TFP gain shows up as unused capacity, not fewer jobs.
+        import os
+        # A linkage hook may hold it off until a start year (_hire_tfp_active False) and
+        # then measure TFP relative to its level at the start (_hire_tfp_ref), so the
+        # switch does not open with a step from TFP accumulated before it.
+        if os.environ.get("LABOUR_DEMAND_USES_TFP") == "1" and getattr(self, "_hire_tfp_active", True):
+            tfp = self.states.get("tfp_multiplier")
+            if tfp is not None:
+                tfp = np.asarray(tfp, dtype=float)
+                ref = getattr(self, "_hire_tfp_ref", None)
+                if ref is not None and np.shape(ref) == tfp.shape:
+                    tfp = np.where(np.asarray(ref) > 0, tfp / np.asarray(ref), tfp)
+                desired = np.where(tfp > 0, np.asarray(desired, dtype=float) / tfp, desired)
+        return desired
 
     def compute_labour_inputs(self, corresponding_firm: np.ndarray, current_labour_inputs: np.ndarray) -> np.ndarray:
         """Calculate effective labor inputs for each firm.
@@ -2190,6 +2238,17 @@ class Firms(Agent):
         )
         return (1 + estimated_inflation) * (self.ts.current("capital_inputs_stock") * (current_good_prices + _emt)).sum(axis=1)
 
+    def _capital_coefficients_for_limit(self) -> np.ndarray:
+        """Opt-in (CEC runs): goods named by index in CEC_NONBINDING_CAPITAL never cap production."""
+        import os
+        cap = self.get_effective_capital_coefficients()
+        raw = os.environ.get("CEC_NONBINDING_CAPITAL")
+        if not raw:
+            return cap
+        cap = np.array(cap, dtype=float)
+        cap[:, [int(x) for x in raw.split(",")]] = np.inf
+        return cap
+
     def compute_capital_inputs_stock(self) -> np.ndarray:
         """Calculate end-of-period capital input stocks.
 
@@ -2924,6 +2983,12 @@ class Firms(Agent):
                     if target is None:
                         continue
 
+                    if mult_key == "intermediate_tech_multipliers":
+                        _intensity_trace(self, "link", i, j, base_before=base_matrix[j, i],
+                                         baseline_eff=baseline_eff, a_int=a_int, c_int=c_int,
+                                         target=target,
+                                         tech_mult=(float(np.mean(np.asarray(multipliers)[firms_i, j]))
+                                                    if multipliers is not None and firms_i.size else 1.0))
                     base_matrix[j, i] = target
                     self._linkage_owned_pairs.setdefault(mult_key, set()).add((i, j))
                     if reset_multipliers and multipliers is not None:
@@ -2951,6 +3016,8 @@ class Firms(Agent):
         include_self: set[int] | None = None,
         pair_ratio: dict[tuple[int, int], float] | None = None,
         exclude_pairs: set[tuple[int, int]] | None = None,
+        mix_renormalise: bool = True,
+        total_index: dict[int, float] | None = None,
     ) -> dict[str, float]:
         """Pin each industry's energy use PER UNIT OF ITS OWN OUTPUT, fuel mix from the source.
 
@@ -3001,10 +3068,17 @@ class Firms(Agent):
         if bought.ndim != 2 or bought.size == 0:
             return {}
         import os as _os
-        # Opt-in (FIRM_INTENSITY_SINGLE_COMPOUND=1): see the note in write() below.
         single_compound = _os.environ.get("FIRM_INTENSITY_SINGLE_COMPOUND") == "1"
         if not hasattr(self, "_intensity_last_written"):
             self._intensity_last_written: dict[tuple[int, int], float] = {}
+        used = None
+        if _os.environ.get("FIRM_INTENSITY_LOOP_BASIS", "").strip().lower() == "used":
+            try:
+                used = np.asarray(self.ts.current("used_intermediate_inputs"), dtype=float)
+                if used.shape != bought.shape:
+                    used = None
+            except Exception:  # noqa: BLE001
+                used = None
         excluded = {(int(i), int(j)) for (i, j) in (exclude_pairs or set())}
         base_matrix = self.base_intermediate_inputs_productivity_matrix
         industry_idx = np.asarray(self.states["Industry"])
@@ -3024,17 +3098,42 @@ class Firms(Agent):
         shift_rows = {int(i) for (i, _j) in share_shifts}
         rows = sorted(shift_rows | {i for (i, _j) in ratios})
         n_written = n_capped = 0
+        # Opt-in (total_index, 2026-11-26): {fuel: source total index vs the first call}. All
+        # desired purchases of that fuel are first collected, then scaled by ONE factor so
+        # their sum follows the source's total (e.g. CIMS provincial non-residential
+        # electricity) instead of model output x source intensity; the per-unit structure
+        # across industries is kept. Scaling the DESIRED level (not the coefficient after the
+        # fact) keeps this closed-loop correction from fighting the rescale.
+        total_index = {int(k): float(v) for k, v in (total_index or {}).items()
+                       if np.isfinite(v) and v > 0.0}
+        pending: dict[int, list] = {k: [] for k in total_index}
+        if not hasattr(self, "_intensity_total_base"):
+            self._intensity_total_base: dict[int, float] = {}
+        total_scale: dict[int, float] = {}
 
         def write(i: int, k: int, firms_i, desired: float) -> None:
+            if k in pending:
+                pending[k].append((i, firms_i, desired))
+                return
+            _write(i, k, firms_i, desired)
+
+        def _write(i: int, k: int, firms_i, desired: float) -> None:
             nonlocal n_written, n_capped
             realised = float(np.nansum(bought[firms_i, k]))
             if realised <= 0.0:
                 return  # zero purchases cannot be multiplied into a quantity
+            if used is not None:
+                # Opt-in (FIRM_INTENSITY_LOOP_BASIS=used): compare the target with last
+                # quarter's USE (production x recipe), not purchases, which also carry
+                # restocking and so overstate or understate the coefficient's own gap.
+                u = float(np.nansum(used[firms_i, k]))
+                if u > 0.0:
+                    realised = u
             if not np.isfinite(desired) or desired <= 0.0:
                 desired = realised / max_step  # walk a zero target down
             step = float(min(max(desired / realised, 1.0 / max_step), max_step))
-            mult_old = float(self._firm_intensity_multiplier.get((i, k), 1.0))
-            mult = mult_old * step
+            _mult_old = float(self._firm_intensity_multiplier.get((i, k), 1.0))
+            mult = _mult_old * step
             mult = float(min(max(mult, 1e-3), 1e3))
             if max_multiplier is not None and max_multiplier > 0.0 and mult > max_multiplier:
                 mult = float(max_multiplier)
@@ -3044,17 +3143,23 @@ class Firms(Agent):
             if not np.isfinite(current) or current <= 0.0:
                 return
             # The stored multiplier is cumulative and meant for a coefficient that ``link``
-            # rewrote this milestone. Where ``link`` did not touch the pair (e.g. ON services'
-            # gas), the coefficient still carries last call's multiplier, and dividing it by
-            # the cumulative one again compounds every correction twice: the coefficient
-            # cycles around a smooth target (the 2045Q1 ON services gas shortfall in the BDA
-            # Reference). Opt-in fix (FIRM_INTENSITY_SINGLE_COMPOUND=1): in that case apply
-            # only this call's change in the multiplier.
+            # rewrote this milestone. Where ``link`` did not touch the pair, the coefficient
+            # still carries last year's multiplier, and dividing it by the cumulative one
+            # again compounds every correction twice. Opt-in fix
+            # (FIRM_INTENSITY_SINGLE_COMPOUND=1, 2026-11-26): in that case apply only this
+            # call's change in the multiplier.
             new_base = current / mult
             last = self._intensity_last_written.get((i, k))
-            if (single_compound and last is not None and mult_old > 0.0
+            if (single_compound and last is not None and _mult_old > 0.0
                     and np.isclose(current, last, rtol=1e-12, atol=0.0)):
-                new_base = current * mult_old / mult
+                new_base = current * _mult_old / mult
+            _intensity_trace(self, "anchor", i, k, out=float(np.nansum(output[firms_i])),
+                             bought=float(np.nansum(bought[firms_i, k])),
+                             used=(float(np.nansum(used[firms_i, k])) if used is not None else -1.0),
+                             realised=realised, desired=desired, step=step,
+                             mult_old=_mult_old, mult=mult,
+                             base_before=current, base_after=new_base,
+                             link_untouched=float(last is not None and np.isclose(current, last, rtol=1e-12, atol=0.0)))
             base_matrix[k, i] = new_base
             self._intensity_last_written[(i, k)] = float(new_base)
             self._linkage_owned_pairs.setdefault("intermediate_tech_multipliers", set()).add((i, k))
@@ -3096,8 +3201,23 @@ class Firms(Agent):
             # The mix-shift fuels share what the ratio-set fuels do not take of the anchor bundle.
             share_left = max(0.0, 1.0 - sum(v0.get(k, 0.0) for k in row_ratio_fuels))
             for k in mix_fuels:
-                write(i, k, firms_i, out_i * e_per_y * share_left * v[k] / s_v)
-        return {"pairs": n_written, "capped": n_capped}
+                if mix_renormalise:
+                    write(i, k, firms_i, out_i * e_per_y * share_left * v[k] / s_v)
+                else:
+                    # Physical-ratio mode: the other fuels are set by their own ratios, so a
+                    # tiny-base fuel takes its own shifted share, not a renormalised remainder.
+                    write(i, k, firms_i, out_i * e_per_y * v[k])
+        for k, items in pending.items():
+            s_now = float(sum(d for (_i, _f, d) in items if np.isfinite(d) and d > 0.0))
+            if s_now <= 0.0:
+                scale = 1.0
+            else:
+                base = self._intensity_total_base.setdefault(k, s_now / total_index[k])
+                scale = float(min(max(total_index[k] * base / s_now, 0.2), 5.0))
+            total_scale[k] = scale
+            for (i, firms_i, d) in items:
+                _write(i, k, firms_i, d * scale)
+        return {"pairs": n_written, "capped": n_capped, "total_scale": total_scale}
 
     def anchor_energy_quantities(
         self,
@@ -3603,6 +3723,10 @@ class Firms(Agent):
 
         # Get configuration parameters, using defaults if not specified
         base_growth = getattr(self.configuration.parameters, "tfp_base_growth_rate", 0.0025)  # 0.25% quarterly
+        # Opt-in per-country override (set by a linkage hook; None = configured rate).
+        _override = getattr(self, "tfp_base_growth_override", None)
+        if _override is not None:
+            base_growth = float(_override)
         elasticity = getattr(self.configuration.parameters, "tfp_investment_elasticity", 0.3)
 
         # Use productivity growth function if available, otherwise use simple growth

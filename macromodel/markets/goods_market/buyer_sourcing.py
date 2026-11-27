@@ -44,6 +44,10 @@ class BuyerSourcing:
         # good sourced from a NAMED origin province, e.g. BC's electricity from CAN_AB at
         # COPPER's import share.  Applied after the import-share targets.
         self.origin_share_targets: dict[tuple[str, str, Optional[int], int], dict[int, float]] = {}
+        # Diagnostic, read-only for the market: the buyer's rest-of-world share of the good
+        # BEFORE its import-share target overrode it, per target key (last clearing). Lets a
+        # caller size how much the target moved away from (or towards) foreign suppliers.
+        self.pre_target_row_share: dict[tuple[str, str, Optional[int], int], float] = {}
 
     @classmethod
     def neutral(cls, participant_names: list[str], n_goods: int, n_industries: int,
@@ -143,6 +147,9 @@ class BuyerSourcing:
                 d_sum = np.nansum(v[dom])
                 if not np.isfinite(v).any() or d_sum <= 0.0:
                     continue
+                v_sum = np.nansum(v)
+                if v_sum > 0.0:
+                    self.pre_target_row_share[(d, b, ind, g)] = float(v[self.row] / v_sum)
                 new = v.copy()
                 new[dom] = v[dom] / d_sum * (1.0 - target)
                 new[self.row] = target
