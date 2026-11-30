@@ -313,9 +313,22 @@ class Firms(Agent):
             return productivity
         out = np.array(productivity, dtype=float, copy=True)
         with np.errstate(divide="ignore"):
-            for i, (share, recipe) in blend.items():
+            for i, spec in blend.items():
                 own = 1.0 / out[i]  # productivity inf (unused input) -> 0 per unit output
-                need = (1.0 - share) * own + share * np.asarray(recipe, dtype=float)
+                if isinstance(spec, list):
+                    # Several parts (BDA net programme, 2026-11-27): need = (1 - sum s) own +
+                    # sum s_k recipe_k. A NEGATIVE s_k is work no longer done: its recipe
+                    # comes out of the firm's inputs. Inputs cannot go below zero; the part
+                    # that does not fit is recorded in recipe_blend_clipped.
+                    need = (1.0 - sum(s for s, _ in spec)) * own
+                    for s, r in spec:
+                        need = need + s * np.asarray(r, dtype=float)
+                    clipped = np.where(need < 0.0, -need, 0.0)
+                    self.recipe_blend_clipped = float(clipped.sum())
+                    need = np.maximum(need, 0.0)
+                else:
+                    share, recipe = spec
+                    need = (1.0 - share) * own + share * np.asarray(recipe, dtype=float)
                 out[i] = np.where(need > 0.0, 1.0 / need, np.inf)
         return out
 
@@ -950,7 +963,9 @@ class Firms(Agent):
             # and the programme (share, programme recipe). A shortage of programme inputs
             # can only hold back the programme line, never the firm's own work.
             own_limit = _limit(self.get_effective_intermediate_coefficients(apply_blend=False))
-            for i, (share, _) in blend.items():
+            for i, spec in blend.items():
+                # list form: only positive parts are extra programme lines
+                share = sum(s for s, _ in spec if s > 0.0) if isinstance(spec, list) else spec[0]
                 limiting[i] = max(limiting[i], (1.0 - share) * own_limit[i])
         self.ts.limiting_intermediate_inputs.append(limiting)
         self.ts.limiting_capital_inputs.append(
@@ -1905,6 +1920,16 @@ class Firms(Agent):
         # firms pay for themselves, see set_exogenous_capital_orders)
         exo = getattr(self, "_exo_capital_orders", None)
         base_buy = self.ts.current("target_intermediate_inputs") + self.ts.current("target_capital_inputs")
+        self._exo_cut = None
+        if exo is not None and (exo < 0.0).any():
+            # Negative entries (BDA net programme, 2026-11-27): capital purchases the owners
+            # no longer make. Taken out of their own planned capital purchases, capped there.
+            target_cap = np.clip(self.ts.current("target_capital_inputs"), 0.0, None)
+            self._exo_cut = np.minimum(np.where(exo < 0.0, -exo, 0.0), target_cap)
+            self.exogenous_capital_cut_shortfall_real = float((np.where(exo < 0.0, -exo, 0.0) - self._exo_cut).sum())
+            exo = np.where(exo > 0.0, exo, 0.0)
+            self.set_goods_to_buy(base_buy + exo - self._exo_cut)
+            return
         self.set_goods_to_buy(base_buy if exo is None else base_buy + exo)
 
     def prepare_selling_goods(self) -> None:
@@ -1970,10 +1995,15 @@ class Firms(Agent):
         """
         buy_real = self.ts.current("real_amount_bought")
         exo = getattr(self, "_exo_capital_orders", None)
+        cut = getattr(self, "_exo_cut", None)
+        desired_investment = self.ts.current("target_capital_inputs")
+        if cut is not None:
+            exo = np.where(exo > 0.0, exo, 0.0)
+            desired_investment = desired_investment - cut
         self._exo_received = None
         if exo is not None:
             wanted = (self.ts.current("target_intermediate_inputs")
-                      + self.ts.current("target_capital_inputs") + exo)
+                      + desired_investment + exo)
             share = np.divide(exo, wanted, out=np.zeros_like(exo), where=wanted > 0)
             self._exo_received = buy_real * share
             buy_real = buy_real - self._exo_received
@@ -1982,7 +2012,7 @@ class Firms(Agent):
             new_capital_inputs,
         ) = self.functions["bought_goods_distributor"].distribute_bought_goods(
             desired_intermediate_inputs=self.ts.current("target_intermediate_inputs"),
-            desired_investment=self.ts.current("target_capital_inputs"),
+            desired_investment=desired_investment,
             buy_real=buy_real,
         )
         self.ts.real_amount_bought_as_intermediate_inputs.append(new_intermediate_inputs)
@@ -2243,10 +2273,17 @@ class Firms(Agent):
         import os
         cap = self.get_effective_capital_coefficients()
         raw = os.environ.get("CEC_NONBINDING_CAPITAL")
-        if not raw:
+        # Opt-in (BDA test 2026-11-29): firms of the industries named by index in
+        # FIRM_NONBINDING_CAPITAL_INDUSTRIES are never capped by any capital good.
+        raw_ind = os.environ.get("FIRM_NONBINDING_CAPITAL_INDUSTRIES")
+        if not raw and not raw_ind:
             return cap
         cap = np.array(cap, dtype=float)
-        cap[:, [int(x) for x in raw.split(",")]] = np.inf
+        if raw:
+            cap[:, [int(x) for x in raw.split(",")]] = np.inf
+        if raw_ind:
+            rows = np.isin(np.asarray(self.states["Industry"]), [int(x) for x in raw_ind.split(",")])
+            cap[rows, :] = np.inf
         return cap
 
     def compute_capital_inputs_stock(self) -> np.ndarray:

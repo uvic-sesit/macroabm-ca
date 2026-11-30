@@ -1421,7 +1421,21 @@ class Households(Agent):
         weight = np.where(np.isfinite(weight) & (weight > 0.0), weight, 0.0)
         if weight.sum() <= 0.0:
             weight = np.ones_like(weight)
-        return np.outer(weight / weight.sum(), orders)
+        if not (orders < 0.0).any():
+            return np.outer(weight / weight.sum(), orders)
+        # Negative entries (BDA net programme, 2026-11-27): purchases the scenario no longer
+        # makes. They come out of the households' OWN planned investment in that good, shared
+        # in proportion to it and capped at it, so no household buys less than zero; the cut
+        # that does not fit is recorded in ``exogenous_investment_cut_shortfall_lcu``.
+        pos = np.where(orders > 0.0, orders, 0.0)
+        neg = np.where(orders < 0.0, -orders, 0.0)
+        out = np.outer(weight / weight.sum(), pos)
+        base = np.clip(np.asarray(self.ts.current("target_investment"), dtype=float), 0.0, None)
+        tot = base.sum(axis=0)
+        frac = np.divide(np.minimum(neg, tot), tot, out=np.zeros_like(tot), where=tot > 0.0)
+        out -= base * frac
+        self.exogenous_investment_cut_shortfall_lcu = float(np.maximum(neg - tot, 0.0).sum())
+        return out
 
     def prepare_selling_goods(self) -> None:
         """Prepare goods sale decisions.
