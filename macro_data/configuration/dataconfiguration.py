@@ -236,6 +236,10 @@ class DataConfiguration(BaseModel):
     # MVP CAN-2022 Canadianized-household integration: path to the validated national Canadian household
     # CSV. When set (CAN 2022), the reader replaces the French-proxy household distribution with it.
     canadianized_can_households_csv: Optional[Path] = None
+    # Optional override for the provincial Canadian IO table. When unset, the reader uses
+    # <raw_data_path>/icio/icio_<year>_can_provinces.csv. The 10-province build points it at a
+    # territory-folded copy so the shared raw_data folder is never modified.
+    provincial_io_csv: Optional[Path] = None
 
     def model_post_init(self, __context: Any) -> None:
         """

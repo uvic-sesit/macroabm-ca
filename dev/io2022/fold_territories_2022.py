@@ -9,8 +9,12 @@ Output) is preserved by construction; territory-province trade simply becomes ex
 trade, which mirrors how the CER linkage already treats the territories (dropped from
 every linkage channel by design).
 
-Input : dev/raw_data variant containing icio/icio_2022_can_provinces.csv (13 regions x OECD-50)
-Output: icio_2022_can_provinces_10prov.csv next to the input (same layout, 10 CAN regions)
+Input : <raw-data root>/icio/icio_2022_can_provinces.csv (13 regions x OECD-50). The root is
+        $MACROABM_RAW_DATA, else <repo>/raw_data, else <repo>/dev/raw_data (see household_prototype/_paths.py).
+Output: dev/io2022/_build/icio_2022_can_provinces_10prov.csv (same layout, 10 CAN regions). The shared
+        raw-data folder is only read, never written.
+
+build_2022_datawrapper_10prov.py calls fold() itself, so running this script by hand is optional.
 
 Usage:
     uv run python dev/io2022/fold_territories_2022.py [--input PATH] [--output PATH]
@@ -20,10 +24,16 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+import sys
+
 import pandas as pd
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "household_prototype"))
+from _paths import raw_data_root  # $MACROABM_RAW_DATA / <repo>/raw_data / <repo>/dev/raw_data
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_INPUT = REPO_ROOT / "dev" / "raw_data_10prov" / "icio" / "icio_2022_can_provinces.csv"
+DEFAULT_INPUT = raw_data_root(REPO_ROOT) / "icio" / "icio_2022_can_provinces.csv"
+DEFAULT_OUTPUT = REPO_ROOT / "dev" / "io2022" / "_build" / "icio_2022_can_provinces_10prov.csv"
 TERRITORIES = ["CAN_YT", "CAN_NT", "CAN_NU"]
 
 
@@ -56,6 +66,7 @@ def fold(input_path: Path, output_path: Path) -> None:
     if len(remaining) != 10 or any(t in remaining for t in TERRITORIES):
         raise AssertionError(f"expected 10 CAN regions after fold, got {remaining}")
 
+    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(output_path)
     print(f"folded table written to {output_path}")
     print(f"regions: {remaining}")
@@ -65,10 +76,9 @@ def fold(input_path: Path, output_path: Path) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--input", type=Path, default=DEFAULT_INPUT)
-    ap.add_argument("--output", type=Path, default=None)
+    ap.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     args = ap.parse_args()
-    output = args.output or args.input.with_name("icio_2022_can_provinces_10prov.csv")
-    fold(args.input, output)
+    fold(args.input, args.output)
 
 
 if __name__ == "__main__":

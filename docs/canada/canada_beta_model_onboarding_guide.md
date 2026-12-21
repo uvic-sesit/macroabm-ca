@@ -59,7 +59,8 @@ the CIMS-COPPER linkage (section 7), not from the model on its own.
 - **Git**, and access to the GitHub repository `uvic-sesit/macroabm-ca`.
 - **uv**, the Python package manager the project uses
   ([install instructions](https://docs.astral.sh/uv/getting-started/installation/);
-  on Windows: `winget install astral-sh.uv`). uv installs the right Python (3.12) itself.
+  on Windows: `winget install astral-sh.uv`). The repository pins Python 3.12
+  (`.python-version`); uv uses an installed 3.12 or downloads one.
 - **Access to the SESIT SharePoint** folder `Projects - Shared/SESIT - MacroABM data`.
 - About 3 GB of free disk space (mostly Python packages) and 8 GB of memory (a run to
   2030 uses about 4 GB).
@@ -76,6 +77,11 @@ uv sync
 `epm` is the branch the current project runs use. `uv sync` creates a `.venv` folder with
 every package at its tested version; the first time takes a few minutes.
 
+If a later `uv run` stops with "Failed to query Python interpreter ... Access is denied", your
+machine blocks the Python that uv downloaded. Install Python 3.12 from python.org (or
+`winget install Python.Python.3.12`), delete `.venv`, and run
+`uv sync --python-preference only-system` so uv uses the installed one.
+
 ### 3.3 Get the starting data (the pickle)
 
 The model starts from one file, the pickle: the 2022 input-output tables and the firms,
@@ -87,9 +93,11 @@ io2022_10prov_2022_v2_pumf_built-2026-08-18.pkl   (20 MB)
 ```
 
 from the SharePoint folder above into `dev/pkl_files/` in your clone (create the folder).
-Everyone uses this same file, so results compare across machines. It can be rebuilt from
-raw data (see `docs/cims_copper_macro_labour/setup.md` in M3-linkages), but you don't need
-to, and a rebuild is not identical because households are sampled at random.
+Everyone uses this same file, so results compare across machines. You don't need to rebuild
+it. If you do, the steps are in `dev/io2022/README.md`, section "Rebuilding the 10-province
+production pickle": point `MACROABM_RAW_DATA` at the SharePoint `raw_data/` folder and run
+three commands. A rebuild matches the pinned file closely but not exactly (that section lists
+the differences), so keep using the pinned file for results you compare with others.
 
 ### 3.4 Check it works
 
@@ -230,8 +238,8 @@ here are the `[Models.MacroABM.Config]` section of its `scenarios/baseline/confi
 
 ## 8. Further reading
 
-- `dev/io2022/README.md`: how the 2022 pickle was built (2022 input-output tables,
-  Canadian households, labour force calibration).
+- `dev/io2022/README.md`: how the 2022 pickle is built and how to rebuild it (2022
+  input-output tables, Canadian households, labour force calibration).
 - `docs/canada/raw_data_reference.md` and `canada_provincial_io_development.md`: the
   earlier 2014 build (43 industries). Background only; the runs here use the 2022 pickle.
 - `docs/macromodel/`: reference pages for the agents and markets.

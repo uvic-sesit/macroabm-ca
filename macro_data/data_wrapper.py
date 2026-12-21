@@ -215,6 +215,7 @@ class DataWrapper:
             use_provincial_can_reader=use_provincial_can_reader,
             regions_dict=regions_dict,
             canadianized_can_households_csv=getattr(configuration, "canadianized_can_households_csv", None),
+            provincial_io_csv=getattr(configuration, "provincial_io_csv", None),
         )
 
         if regions_dict:
