@@ -50,7 +50,8 @@ uv run python dev/io2022/build_2022_datawrapper_10prov.py --canadianized-househo
 - The build checks its inputs first and names any missing file. It then folds the territories of
   `raw_data/icio/icio_2022_can_provinces.csv` into ROW, writing
   `dev/io2022/_build/icio_2022_can_provinces_10prov.csv` (a few seconds), and builds the pickle
-  (about 5 minutes, 20 MB).
+  (about 5 minutes, 20 MB). It will not overwrite an existing pickle: add `--force` to rebuild
+  under the same name.
 - `MACROABM_RAW_DATA` is the one setting. Without it the scripts look for `raw_data/` at the repository
   root, then `dev/raw_data/`.
 
