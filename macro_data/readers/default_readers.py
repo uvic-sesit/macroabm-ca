@@ -258,6 +258,7 @@ class DataReaders:
         use_provincial_can_reader: bool = False,
         regions_dict: dict[Country, list[Region]] = None,
         canadianized_can_households_csv: Optional[Path] = None,
+        provincial_io_csv: Optional[Path] = None,
     ):
         if regions_dict:
             all_regions = [region for regions in regions_dict.values() for region in regions]
@@ -451,7 +452,11 @@ class DataReaders:
                     f"Provincial Canadian reader supports years {sorted(provincial_io_files)}; "
                     f"got {simulation_year}."
                 )
-            disagg_path = raw_data_path / "icio" / provincial_io_files[simulation_year]
+            disagg_path = (
+                Path(provincial_io_csv)
+                if provincial_io_csv is not None
+                else raw_data_path / "icio" / provincial_io_files[simulation_year]
+            )
             df = pd.read_csv(disagg_path, header=[0, 1], index_col=[0, 1])
 
             df *= 1e6  # Scale to millions

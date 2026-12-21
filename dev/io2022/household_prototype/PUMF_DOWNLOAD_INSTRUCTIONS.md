@@ -51,5 +51,9 @@ The column maps are already filled (`SFS_COLUMN_MAP` / SHS layout parser / CIS s
 ```bash
 uv run python dev/io2022/household_prototype/prepare_household_canadianization.py --real   # balance sheet + income
 uv run python dev/io2022/household_prototype/prepare_household_consumption.py --real        # consumption + saving
-uv run python dev/io2022/build_2022_datawrapper.py --canadianized --force --check-households # integrate + build
+uv run python dev/io2022/build_2022_datawrapper.py --canadianized --force --check-households # 13-region build
 ```
+The survey files are already in the SharePoint `raw_data/can_2022/pumf/`; download them only if you are
+refreshing them. For the 10-province production pickle the last step is
+`build_2022_datawrapper_10prov.py --canadianized-households --lfs-unemployment` instead (note the
+different flag name): see "Rebuilding the 10-province production pickle" in `dev/io2022/README.md`.

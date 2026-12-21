@@ -2,16 +2,23 @@
 
 Same as build_2022_datawrapper.py (the colleague's validated 13-region build) except:
   * territories YT/NT/NU are folded into ROW at the IO-table level
-    (fold_territories_2022.py) instead of being simulated -- the production
+    (fold_territories_2022.fold) instead of being simulated -- the production
     CER-MacroABM workflow is a 10-province structure end to end, and the CER linkage
     drops the territories from every channel by design;
-  * INPUT_PATH is dev/raw_data_10prov (a local overlay whose icio/ holds the folded
-    table under the standard 2022 filename);
   * no territory scale hack needed.
 
+Inputs: the raw-data root is $MACROABM_RAW_DATA, else <repo>/raw_data, else <repo>/dev/raw_data
+(household_prototype/_paths.py). Point it at the SESIT SharePoint folder
+"SESIT - MacroABM data/raw_data" (unzipped). The script folds that root's 13-region
+icio/icio_2022_can_provinces.csv into dev/io2022/_build/icio_2022_can_provinces_10prov.csv on
+every build and reads it from there; the shared folder itself is never written.
+
+The production pickle (io2022_10prov_2022_v2_pumf_built-2026-08-18.pkl) recipe is in
+dev/io2022/README.md, "Rebuilding the 10-province production pickle".
+
 Usage:
-    uv run python dev/io2022/build_2022_datawrapper_10prov.py --force \
-        [--pickle dev/pkl_files/<name>.pkl]
+    uv run python dev/io2022/build_2022_datawrapper_10prov.py --canadianized-households \
+        --lfs-unemployment --build-only --pickle dev/pkl_files/<name>.pkl
 """
 from __future__ import annotations
 
@@ -19,14 +26,20 @@ import argparse
 import time
 from pathlib import Path
 
+import sys
+
 import numpy as np
 
 from macro_data import DataWrapper, configuration_utils
 from macro_data.configuration.countries import Country as CountryCode
 from macro_data.configuration.region import Region
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "household_prototype"))
+from _paths import raw_data_root  # $MACROABM_RAW_DATA / <repo>/raw_data / <repo>/dev/raw_data
+from fold_territories_2022 import DEFAULT_OUTPUT as FOLDED_IO_CSV, fold
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
-INPUT_PATH = REPO_ROOT / "dev" / "raw_data_10prov"
+INPUT_PATH = raw_data_root(REPO_ROOT)
 PKL_PATH = REPO_ROOT / "dev" / "pkl_files" / "io2022_10prov_2022.pkl"
 # Validated national Canadian household file (SFS-2023 donor transplant + CIS-2022 income
 # + SHS-2023 consumption). With --canadianized-households every province samples this
@@ -51,6 +64,37 @@ REGIONS = [
     Region.from_code("CAN_QC", "Quebec"),
     Region.from_code("CAN_SK", "Saskatchewan"),
 ]
+
+
+def check_inputs(raw_root: Path, canadianized_households: bool, lfs_unemployment: bool) -> None:
+    """Fail early, naming every missing input, instead of deep inside the build."""
+    required = {
+        "icio/icio_2022_can_provinces.csv": "2022 provincial IO table (13 regions)",
+        "can_2022/employment_shares_oecd50_by_province.csv": "2022 provincial inputs",
+        "hfcs": "household survey folder",
+        "emission_factors/emitting_fraction_CO2.csv": "emission shares",
+        "emission_factors/EN-GHG_EconSectByGas-CA_Emissions_2014_2023_v4.csv": "methane inventory",
+        "cims_prices/firm_prices.csv": "exogenous sector prices",
+    }
+    if lfs_unemployment:
+        required["canadian_inputs/provincial_macro_series.csv"] = "LFS 2022 unemployment targets"
+    missing = [f"  {rel}  ({what})" for rel, what in required.items() if not (raw_root / rel).exists()]
+    # Read from the root itself, and skipped without an error when absent (ProvincialLabourReader),
+    # which silently changes wages and everything built on them.
+    if not any(raw_root.glob("3610000101_customizedLayoutData*processed.csv")):
+        missing.append("  3610000101_customizedLayoutData - 2014 - processed.csv  (StatCan labour share, "
+                       "at the top of raw_data/, not in a subfolder)")
+    if canadianized_households and not CANADIANIZED_HH_CSV.exists():
+        missing.append(
+            f"  {CANADIANIZED_HH_CSV.relative_to(REPO_ROOT)}  (run the two household_prototype prep "
+            "scripts first, see dev/io2022/README.md)"
+        )
+    if missing:
+        raise FileNotFoundError(
+            f"Raw-data root: {raw_root}\nMissing:\n" + "\n".join(missing) + "\n"
+            "Set MACROABM_RAW_DATA to the SharePoint folder 'SESIT - MacroABM data/raw_data' "
+            "(the folder holding icio/, can_2022/, hfcs/, ...)."
+        )
 
 
 def build_data_config(scale: int = 1000, canadianized_households: bool = False):
@@ -83,6 +127,7 @@ def build_data_config(scale: int = 1000, canadianized_households: bool = False):
         data_config.country_configs[region] = region_config
 
     data_config.aggregation_structure = {CountryCode("CAN"): REGIONS}
+    data_config.provincial_io_csv = FOLDED_IO_CSV
     if canadianized_households:
         if not CANADIANIZED_HH_CSV.exists():
             raise FileNotFoundError(
@@ -98,12 +143,9 @@ def build_pickle(pkl_path: Path = PKL_PATH, scale: int = 1000, force: bool = Fal
     if pkl_path.exists() and not force:
         print(f"Pickle already exists at {pkl_path} - skipping (use --force to rebuild).")
         return
-    folded = INPUT_PATH / "icio" / "icio_2022_can_provinces.csv"
-    if not folded.exists():
-        raise FileNotFoundError(
-            f"{folded} missing - run dev/io2022/fold_territories_2022.py first and place the "
-            "folded table under that name in the raw_data_10prov overlay."
-        )
+    print(f"Raw-data root: {INPUT_PATH}")
+    check_inputs(INPUT_PATH, canadianized_households, lfs_unemployment)
+    fold(INPUT_PATH / "icio" / "icio_2022_can_provinces.csv", FOLDED_IO_CSV)
     pkl_path.parent.mkdir(parents=True, exist_ok=True)
     data_config = build_data_config(scale=scale, canadianized_households=canadianized_households)
     t0 = time.time()

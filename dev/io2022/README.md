@@ -1,5 +1,11 @@
 # MacroABM-CA — 2022 Provincial IO Integration
 
+> **Which pickle do I want?** The model runs (onboarding notebook, `scenarios/macro_only.py`, the
+> M3-linkages workflow) use the **10-province** pickle `io2022_10prov_2022_v2_pumf_built-2026-08-18.pkl`
+> with Canadian households. Copy it from SharePoint; to rebuild it, follow
+> [Rebuilding the 10-province production pickle](#rebuilding-the-10-province-production-pickle).
+> Sections 1-7 below document the 13-region integration build that it was derived from.
+
 > **Status: work in progress** (branch `feature/io-2022-integration`). The 2022 base year builds and
 > runs on the simple/default baseline; it is **stable over 13 quarters — all 13 regions, no collapse,
 > 0 NaN/inf** (real GVA 687.3B→676.9B, −1.5%; unemployment 7.7→9.1%). The earlier small-region collapse
@@ -12,6 +18,58 @@ the work is data mapping and calibration.
 - Detailed change log (provenance): [`INTEGRATION_LOG.md`](INTEGRATION_LOG.md) (entries #0–#34)
 - IO table pipeline (separate repo): `github.com/esizadi/macroabm-io2022` (private) — produces the
   2022 provincial IO table and the validated province×sector inputs used here.
+
+---
+
+## Rebuilding the 10-province production pickle
+
+This rebuilds `io2022_10prov_2022_v2_pumf_built-2026-08-18.pkl`: 10 provinces (territories folded
+into ROW), Canadian households (SFS-2023 + CIS-2022 + SHS-2023 survey files), and t0 unemployment
+calibrated to LFS 2022. Most users never need this: copy the pinned file instead (see
+`docs/canada/canada_beta_model_onboarding_guide.md`, section 3.3).
+
+**Data.** Everything comes from the SESIT SharePoint folder `Projects - Shared/SESIT - MacroABM data`,
+subfolder `raw_data/` (about 14 GB, mostly `hfcs/`). Sync it through OneDrive ("Always keep on this
+device") or copy it to a local disk. Use the `raw_data/` folder, not `raw_data.zip`, which is an older
+snapshot. Take the whole folder, including the loose files at its top level: the build reads
+`3610000101_customizedLayoutData - 2014 - processed.csv` from there. Nothing else is needed, and the
+scripts never write into this folder.
+
+**Commands**, from the repository root (PowerShell shown; in bash use `export MACROABM_RAW_DATA=...`):
+
+```powershell
+$env:MACROABM_RAW_DATA = "C:\path\to\SESIT - MacroABM data\raw_data"
+uv sync
+uv run python dev/io2022/household_prototype/prepare_household_canadianization.py --real
+uv run python dev/io2022/household_prototype/prepare_household_consumption.py --real
+uv run python dev/io2022/build_2022_datawrapper_10prov.py --canadianized-households --lfs-unemployment --build-only --pickle dev/pkl_files/io2022_10prov_2022_v2_rebuilt.pkl
+```
+
+- The two household steps take under a minute and write
+  `dev/io2022/household_prototype/prototype_household*.csv`.
+- The build checks its inputs first and names any missing file. It then folds the territories of
+  `raw_data/icio/icio_2022_can_provinces.csv` into ROW, writing
+  `dev/io2022/_build/icio_2022_can_provinces_10prov.csv` (a few seconds), and builds the pickle
+  (about 5 minutes, 20 MB). It will not overwrite an existing pickle: add `--force` to rebuild
+  under the same name.
+- `MACROABM_RAW_DATA` is the one setting. Without it the scripts look for `raw_data/` at the repository
+  root, then `dev/raw_data/`.
+
+**What to expect.** Checked on 2026-12-20 from a fresh clone against the SharePoint data: firms,
+households, banks, governments and trade shares match the pinned pickle to within 1e-9 relative
+(the build is seeded, so households are reproduced too). Three differences remain, all from code
+changes made after the pinned file was built (a simulation from the rebuild has not yet been
+compared with one from the pinned file):
+
+| item | pinned file | rebuild | reason |
+|---|---|---|---|
+| methane (CH4) factors | 4x larger | annualised | calculation fixed in `3f16354`; the model rescales older pickles by the same factor on load |
+| exogenous prices `nominal_scale` | absent | present | optional field added later (`e689c66`) |
+| OBPS carbon-price tables | stored | absent | no longer read from raw data; the linkage supplies them at run time (`bc1959f`) |
+
+Earlier versions of this recipe failed with
+`dev/raw_data_10prov/icio/icio_2022_can_provinces.csv missing`: the build script read only a
+hand-made `dev/raw_data_10prov/` folder and ignored `MACROABM_RAW_DATA`. That folder is no longer used.
 
 ---
 
@@ -137,6 +195,10 @@ dev/io2022/
   INTEGRATION_LOG.md             detailed change log (#0–#35)
   NEW_THREAD_HANDOFF.md          working handoff / forensic notes
   build_2022_datawrapper.py      builds the 2022 DataWrapper pickle
+  build_2022_datawrapper_10prov.py  builds the 10-province production pickle (see the rebuild section)
+  fold_territories_2022.py       folds YT/NT/NU into ROW (called by the 10-province build)
+  lfs_unemployment_2022.py       --lfs-unemployment: t0 unemployment calibrated to LFS 2022
+  household_prototype/           Canadian household inputs (survey prep scripts, PUMF instructions)
   run_simple_baseline_2022.py    runs the validated simple/default 13q baseline
   run_candidate_2022.py          candidate growth baseline (parked, #30)
   prepare_compensation_input.py  regenerate the CoE input from the io2022 pipeline
