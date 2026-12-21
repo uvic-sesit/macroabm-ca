@@ -31,7 +31,9 @@ calibrated to LFS 2022. Most users never need this: copy the pinned file instead
 **Data.** Everything comes from the SESIT SharePoint folder `Projects - Shared/SESIT - MacroABM data`,
 subfolder `raw_data/` (about 14 GB, mostly `hfcs/`). Sync it through OneDrive ("Always keep on this
 device") or copy it to a local disk. Use the `raw_data/` folder, not `raw_data.zip`, which is an older
-snapshot. Nothing else is needed: the scripts never write into this folder.
+snapshot. Take the whole folder, including the loose files at its top level: the build reads
+`3610000101_customizedLayoutData - 2014 - processed.csv` from there. Nothing else is needed, and the
+scripts never write into this folder.
 
 **Commands**, from the repository root (PowerShell shown; in bash use `export MACROABM_RAW_DATA=...`):
 

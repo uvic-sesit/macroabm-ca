@@ -79,6 +79,11 @@ def check_inputs(raw_root: Path, canadianized_households: bool, lfs_unemployment
     if lfs_unemployment:
         required["canadian_inputs/provincial_macro_series.csv"] = "LFS 2022 unemployment targets"
     missing = [f"  {rel}  ({what})" for rel, what in required.items() if not (raw_root / rel).exists()]
+    # Read from the root itself, and skipped without an error when absent (ProvincialLabourReader),
+    # which silently changes wages and everything built on them.
+    if not any(raw_root.glob("3610000101_customizedLayoutData*processed.csv")):
+        missing.append("  3610000101_customizedLayoutData - 2014 - processed.csv  (StatCan labour share, "
+                       "at the top of raw_data/, not in a subfolder)")
     if canadianized_households and not CANADIANIZED_HH_CSV.exists():
         missing.append(
             f"  {CANADIANIZED_HH_CSV.relative_to(REPO_ROOT)}  (run the two household_prototype prep "
