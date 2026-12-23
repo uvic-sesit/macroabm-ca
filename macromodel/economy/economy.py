@@ -600,6 +600,19 @@ class Economy:
                     / self.ts.initial("initial_price")[0][0]
                 ]
             )
+        elif getattr(self, "cpi_formula", "arithmetic") == "geometric":
+            # Opt-in (MMCF R3, 2026-12-08): share-weighted GEOMETRIC mean of good prices.
+            # Households hold fixed nominal budget shares (Cobb-Douglas), whose exact
+            # cost-of-living index is geometric; the arithmetic mean below overstates it
+            # whenever relative prices move, and indexing spending to it raises real
+            # consumption (measured: +5-6.5% in PT-Constrained vs NZ). Same base: all
+            # initial good prices are 1, so both formulas start equal.
+            gp = np.asarray(self.ts.current("good_prices"), dtype=float)
+            ok = gp > 0.0
+            w = consumption_by_industry_norm[ok] / consumption_by_industry_norm[ok].sum()
+            self.ts.cpi.append(
+                [np.exp(np.dot(w, np.log(gp[ok]))) / self.ts.initial("initial_price")[0][0]]
+            )
         else:
             consumption_by_industry_norm /= consumption_by_industry_norm.sum()
             self.ts.cpi.append(

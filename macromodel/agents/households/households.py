@@ -761,6 +761,11 @@ class Households(Agent):
                 but a good that is not available cannot inflate the weight beyond it.
             order_margin: the ``"bounded"`` cap on ordered over desired quantity.
         """
+        # Goods this anchor pins (read by _programme_respend, which leaves them out).
+        self._anchored_energy_goods = (
+            {int(k) for k in (energy_indices or [])} | {int(k) for k in (targets or {})}
+            | {int(k) for k in (increments or {})}
+        )
         if not (targets or increments) or not prices:
             return
         try:
@@ -1393,9 +1398,50 @@ class Households(Agent):
         """
         to_buy = self.ts.current("target_consumption") + self.ts.current("target_investment")
         extra = self._exogenous_investment_by_household()
+        self._respend_consumption = None
+        if getattr(self, "programme_respend", False):
+            self.programme_respend_lcu = 0.0
         if extra is not None:
+            respend = None
+            if getattr(self, "programme_respend", False):
+                respend = self._programme_respend(-float(np.sum(extra)))
             to_buy = to_buy + extra
+            if respend is not None:
+                to_buy = np.clip(to_buy + respend, 0.0, None)
         self.set_goods_to_buy(1.0 / self.exchange_rate_usd_to_lcu * to_buy)
+
+    def _programme_respend(self, amount_lcu: float) -> Optional[np.ndarray]:
+        """Spread a programme saving (> 0) or outlay (< 0) over the usual basket (BDA v11).
+
+        Opt-in through ``programme_respend`` (set by the investment-injection hook). Households
+        keep their total spending: ``amount_lcu`` is minus their net programme outlay this
+        quarter (their share of the construction work added, less the purchases no longer
+        made), so a saving is spent and an outlay is found by spending less elsewhere. The
+        split is each household's planned consumption plus investment, good by good, in its
+        current proportions (construction included), with the goods the household energy
+        anchor pins left out (their quantities come from CIMS). A cut is capped at the
+        planned amounts. The consumption part is recorded so the classification of what
+        is bought as consumption or investment stays right (``_respend_consumption``).
+        """
+        if not np.isfinite(amount_lcu) or amount_lcu == 0.0:
+            return None
+        tc = np.clip(np.asarray(self.ts.current("target_consumption"), dtype=float), 0.0, None)
+        ti = np.clip(np.asarray(self.ts.current("target_investment"), dtype=float), 0.0, None)
+        w = tc + ti
+        energy = sorted(getattr(self, "_anchored_energy_goods", set()) or ())
+        if energy:
+            w = w.copy()
+            w[..., [j for j in energy if j < w.shape[-1]]] = 0.0
+        total = float(w.sum())
+        if total <= 0.0:
+            return None
+        amount = max(amount_lcu, -total)
+        out = w * (amount / total)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            cons_share = np.where(w > 0.0, tc / np.where(tc + ti > 0.0, tc + ti, 1.0), 0.0)
+        self._respend_consumption = out * cons_share
+        self.programme_respend_lcu = float(amount)
+        return out
 
     def set_exogenous_investment_orders(self, orders_lcu) -> None:
         """Add exogenous investment purchases (nominal LCU per good, all households).
@@ -1497,9 +1543,14 @@ class Households(Agent):
         self.ts.amount_bought.append(self.ts.current("nominal_amount_spent_in_lcu").sum(axis=1))
 
         # Distribute
+        target_c = self.ts.current("target_consumption")
+        respend_c = getattr(self, "_respend_consumption", None)
+        if respend_c is not None:
+            # BDA v11 programme respend: its consumption part counts as consumption.
+            target_c = np.clip(target_c + respend_c, 0.0, None)
         consumption_by_good = np.minimum(
             self.ts.current("nominal_amount_spent_in_lcu"),
-            self.ts.current("target_consumption"),
+            target_c,
         )
 
         if add_emissions:

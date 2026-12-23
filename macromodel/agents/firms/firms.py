@@ -1349,6 +1349,11 @@ class Firms(Agent):
                 ref = getattr(self, "_hire_tfp_ref", None)
                 if ref is not None and np.shape(ref) == tfp.shape:
                     tfp = np.where(np.asarray(ref) > 0, tfp / np.asarray(ref), tfp)
+                # Opt-in (set by a linkage hook): firms whose hiring follows only the base
+                # TFP trend; their investment-driven gains still raise capacity.
+                base_only = getattr(self, "_hire_base_only", None)
+                if base_only is not None and np.shape(base_only) == tfp.shape:
+                    tfp = np.where(base_only, self._hire_base_index, tfp)
                 desired = np.where(tfp > 0, np.asarray(desired, dtype=float) / tfp, desired)
         return desired
 
@@ -1705,6 +1710,31 @@ class Firms(Agent):
             current_good_prices,
         )
 
+    def _capital_order_basis(self) -> tuple[np.ndarray, np.ndarray]:
+        """Output levels behind replacement orders and behind the expansion term.
+
+        Default: replacement for PLANNED output (target capped by the capital limit),
+        expansion from target / realised output.  Wear, however, is charged on REALISED
+        output, so a shortage of another input (e.g. gas) makes a firm replace more than it
+        wore out and expand although capital was not what held it back.
+
+        Opt-in (CAPITAL_ORDERS_ON_WEAR=1): replacement equals this quarter's wear, and
+        expansion is measured against the output the firm's capital allowed.  The two rules
+        agree whenever realised output equals min(target, capital limit).  Firms never capped
+        by capital, and industries in CAPITAL_ORDERS_ON_WEAR_EXCLUDE (indices; their capital
+        path is set elsewhere), keep the default.
+        """
+        import os
+        planned = self.ts.current("target_capital_inputs_production")
+        realised = self.ts.current("production")
+        if os.environ.get("CAPITAL_ORDERS_ON_WEAR") != "1":
+            return planned, realised
+        limit = np.asarray(self.ts.current("limiting_capital_inputs"), dtype=float)
+        skip = [int(i) for i in os.environ.get("CAPITAL_ORDERS_ON_WEAR_EXCLUDE", "").split(",") if i.strip()]
+        on = np.isfinite(limit) & ~np.isin(np.asarray(self.states["Industry"], dtype=int), skip)
+        allowed = np.maximum(realised, np.minimum(self.ts.current("target_production"), limit))
+        return np.where(on, realised, planned), np.where(on, allowed, realised)
+
     def compute_unconstrained_demand_for_capital_inputs(
         self, good_prices: np.ndarray, extra_taxes: Optional[np.ndarray] = None
     ) -> np.ndarray:
@@ -1724,14 +1754,15 @@ class Firms(Agent):
         Returns:
             np.ndarray: Unconstrained capital input demand for each firm
         """
+        replacement_basis, output_basis = self._capital_order_basis()
         return self.functions["target_capital_inputs"].compute_unconstrained_target_capital_inputs(
-            current_target_production=self.ts.current("target_capital_inputs_production"),
+            current_target_production=replacement_basis,
             capital_inputs_depreciation_matrix=self.base_capital_inputs_depreciation_matrix[
                 :, self.states["Industry"]
             ].T,
             prev_capital_inputs_stock=self.ts.current("capital_inputs_stock"),
             initial_capital_inputs_stock=self.ts.initial("capital_inputs_stock"),
-            prev_production=self.ts.current("production"),
+            prev_production=output_basis,
             initial_production=self.ts.initial("production"),
             substitution_bundle_matrix=self.substitution_bundles,
             previous_good_prices=good_prices,
@@ -2141,6 +2172,39 @@ class Firms(Agent):
         )
         return (current_good_prices + _emt)[self.states["Industry"]] * self.ts.current("inventory")
 
+    def _record_own_work_needs(self) -> None:
+        """Keep this quarter's input needs per unit of output, with and without the programme.
+
+        Read by :meth:`anchor_energy_intensity` (FIRM_INTENSITY_OWN_WORK=1) in the next
+        quarter, when the recipe and the programme may already have changed. {} when no
+        firm carries a programme recipe.
+        """
+        self._own_work_needs: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        blend = getattr(self, "_recipe_blend", None)
+        if not blend:
+            return
+        own = np.asarray(self.get_effective_intermediate_coefficients(apply_blend=False), dtype=float)
+        full = np.asarray(self.get_effective_intermediate_coefficients(), dtype=float)
+        with np.errstate(divide="ignore"):
+            for i in blend:
+                self._own_work_needs[int(i)] = (1.0 / own[i], 1.0 / full[i])
+
+    def _own_work_purchases(self, purchases: np.ndarray, output: np.ndarray) -> np.ndarray:
+        """Last quarter's purchases as if programme firms had done only their own work.
+
+        A programme (or purchases no longer made) changes construction's inputs per unit of
+        output. Purchases are rescaled by own need / actual need; an input the programme
+        removed entirely is put back at output x own need. Other firms are untouched.
+        """
+        needs = getattr(self, "_own_work_needs", None)
+        if not needs:
+            return purchases
+        out = np.array(purchases, dtype=float, copy=True)
+        for i, (own, full) in needs.items():
+            ratio = np.divide(own, full, out=np.zeros_like(own), where=full > 0.0)
+            out[i] = np.where(full > 0.0, out[i] * ratio, output[i] * own)
+        return out
+
     def compute_used_intermediate_inputs(self):
         """Calculate intermediate inputs used in production.
 
@@ -2153,6 +2217,7 @@ class Firms(Agent):
         Returns:
             np.ndarray: Used intermediate inputs for each firm
         """
+        self._record_own_work_needs()
         return self.functions["production"].compute_intermediate_inputs_used(
             realised_production=self.ts.current("production"),
             intermediate_inputs_productivity_matrix=self.get_effective_intermediate_coefficients(),
@@ -3055,6 +3120,7 @@ class Firms(Agent):
         exclude_pairs: set[tuple[int, int]] | None = None,
         mix_renormalise: bool = True,
         total_index: dict[int, float] | None = None,
+        smooth_ratio: dict[tuple[int, int], tuple[float, float]] | None = None,
     ) -> dict[str, float]:
         """Pin each industry's energy use PER UNIT OF ITS OWN OUTPUT, fuel mix from the source.
 
@@ -3095,6 +3161,14 @@ class Firms(Agent):
         ``exclude_pairs`` ({(industry, good)}): purchases that are FEEDSTOCK, not fuel
         (refineries' crude oil from B06), kept out of the energy bundle and left to ``link``.
 
+        ``smooth_ratio`` ({(industry, fuel): (ratio, cutoff)}): fuels whose source ratio has
+        passed the caller's cutoff. Their share-shift target is kept between cutoff x base and
+        ratio x base, so crossing the cutoff does not make the target jump. Only without
+        *mix_renormalise*.
+
+        FIRM_INTENSITY_OWN_WORK=1: firms carrying a programme recipe are compared with the
+        target on their own work only (:meth:`_own_work_purchases`).
+
         Returns a small summary for logging.
         """
         try:
@@ -3116,6 +3190,10 @@ class Firms(Agent):
                     used = None
             except Exception:  # noqa: BLE001
                 used = None
+        if _os.environ.get("FIRM_INTENSITY_OWN_WORK") == "1":
+            bought = self._own_work_purchases(bought, output)
+            if used is not None:
+                used = self._own_work_purchases(used, output)
         excluded = {(int(i), int(j)) for (i, j) in (exclude_pairs or set())}
         base_matrix = self.base_intermediate_inputs_productivity_matrix
         industry_idx = np.asarray(self.states["Industry"])
@@ -3243,7 +3321,12 @@ class Firms(Agent):
                 else:
                     # Physical-ratio mode: the other fuels are set by their own ratios, so a
                     # tiny-base fuel takes its own shifted share, not a renormalised remainder.
-                    write(i, k, firms_i, out_i * e_per_y * v[k])
+                    desired_k = out_i * e_per_y * v[k]
+                    base_k = out_i * e0 * v0.get(k, 0.0)
+                    if smooth_ratio and (i, k) in smooth_ratio and base_k > 0.0:
+                        r_k, cut_k = smooth_ratio[(i, k)]
+                        desired_k = min(r_k * base_k, max(cut_k * base_k, desired_k))
+                    write(i, k, firms_i, desired_k)
         for k, items in pending.items():
             s_now = float(sum(d for (_i, _f, d) in items if np.isfinite(d) and d > 0.0))
             if s_now <= 0.0:
@@ -3786,6 +3869,11 @@ class Firms(Agent):
         """
         tfp_growth = self.compute_tfp_growth()
         self.states["tfp_multiplier"] *= 1 + tfp_growth
+        if getattr(self, "_hire_base_only", None) is not None:
+            base = getattr(self, "tfp_base_growth_override", None)
+            if base is None:
+                base = getattr(self.configuration.parameters, "tfp_base_growth_rate", 0.0025)
+            self._hire_base_index *= 1 + float(base)
 
     def _mask_linkage_owned(self, growth: np.ndarray, multiplier_key: str) -> np.ndarray:
         """Zero technical-coefficient growth on (industry, input) pairs the linkage owns.

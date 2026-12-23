@@ -283,6 +283,35 @@ class Simulation:
                 )
             hook(self, year, month)
 
+    def _rng_reseed(self, phase: int, index: int = 0) -> None:
+        """Opt-in keyed reseeding (MMCF R3, 2026-12-08): ``rng_phase_reseed``.
+
+        The model draws every random number from one global stream (numpy and numba), and
+        how many it draws depends on the state (credit-market shuffles over the firms with
+        needs, housing decisions over households, ...).  One extra draw anywhere then shifts
+        every later draw, so two scenarios lose common random numbers within a year and
+        differ by a whole random history (measured: firm log-price gap std 0 -> 1.3% in one
+        quarter, Reference vs its own growth run).  With the switch on, both global streams
+        are reseeded at each phase boundary from (seed, year, month, phase, country index),
+        so a different draw count can only shift draws inside that phase, province and
+        quarter.  Off (default): untouched.
+        """
+        if not getattr(self, "rng_phase_reseed", False) or self.configuration.seed is None:
+            return
+        key = np.random.SeedSequence(
+            [int(self.configuration.seed), int(self.timestep.year), int(self.timestep.month), int(phase), int(index)]
+        ).generate_state(1)[0]
+        np.random.seed(int(key))
+        set_seed(int(key))
+        if phase == 5:
+            # the labour-force demography keeps its own generator; key it per quarter too
+            try:
+                demo = list(self.countries.values())[index].individuals.functions.get("demography")
+            except (AttributeError, IndexError):
+                demo = None
+            if demo is not None and hasattr(demo, "_rng"):
+                demo._rng = np.random.default_rng(int(key) + 1)
+
     def iterate(self, t: int = 0):
         """Execute one timestep of the simulation.
 
@@ -350,6 +379,7 @@ class Simulation:
                 )
 
         for ind, country in enumerate(self.countries.values()):
+            self._rng_reseed(1, ind)
             exchange_rate = self.exchange_rates.get_current_exchange_rates_from_usd_to_lcu(
                 country_name=country.country_name,
                 current_year=self.timestep.year,
@@ -367,7 +397,9 @@ class Simulation:
                 country.economy.ts.override_current(
                     "estimated_ppi_inflation", [national_ppi_expectation]
                 )
+            self._rng_reseed(11, ind)
             country.target_setting_phase()
+            self._rng_reseed(12, ind)
             country.clear_labour_market()
             country.update_planning_metrics()
 
@@ -376,10 +408,12 @@ class Simulation:
             self.regional_aggregator.sync_central_banks(self.countries)
 
         for ind, country in enumerate(self.countries.values()):
+            self._rng_reseed(2, ind)
             # Clearing the housing and the credit market
             logging.info("Clearing the housing and the credit market")
             country.prepare_housing_market_clearing()
             country.clear_housing_market()
+            self._rng_reseed(21, ind)
             country.prepare_credit_market_clearing()
             country.clear_credit_market()
             country.process_housing_market_clearing()
@@ -392,6 +426,7 @@ class Simulation:
         # Prepare goods market clearing
         logging.info("Prepare goods market clearing (ROW)")
 
+        self._rng_reseed(3)
         # Prepare goods market clearing
         aggregate_country_production_index = self.production_price_index
         total_real_production = self.total_real_production
@@ -408,6 +443,7 @@ class Simulation:
         )
 
         logging.info("Clearing the goods market")
+        self._rng_reseed(4)
         # Clearing the goods market
         self.goods_market.prepare()
         self.goods_market.clear()
@@ -416,7 +452,8 @@ class Simulation:
         logging.info("Updating metrics")
         # After goods market clearing
         self.rest_of_the_world.record_bought_goods()
-        for country in self.countries.values():
+        for ind, country in enumerate(self.countries.values()):
+            self._rng_reseed(5, ind)
             country.update_realised_metrics()
             country.update_population_structure()
 

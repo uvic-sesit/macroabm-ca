@@ -1221,6 +1221,11 @@ def build_link_prehook(
                                 # retired before 2022 in COPPER but in the IO-2022 recipe): zero.
                                 ratios[(industries.index("D"), industries.index(j_code))] = 0.0
                     n_phys = 0
+                    # Opt-in (FIRM_ENERGY_PHYS_SMOOTH=1): above the cutoff the share-shift target is
+                    # kept between the cutoff and the physical ratio, so a fuel crossing it does
+                    # not drop (BC services' gas fell 26-47 % in one step in 2041).
+                    _phys_smooth = _os.environ.get("FIRM_ENERGY_PHYS_SMOOTH") == "1"
+                    smooth: dict[tuple[int, int], tuple[float, float]] = {}
                     for (ii, jj), (p0, p1) in phys.items():
                         if p0 < _PHYS_MIX_MIN_SHARE or (ii, jj) in ratios:
                             continue
@@ -1235,6 +1240,8 @@ def build_link_prehook(
                             # Strong growth from a model base that may already be larger than the
                             # source's (MB manufacturing electricity): a ratio overshoots, the
                             # additive shift does not.
+                            if _phys_smooth:
+                                smooth[(ii, jj)] = (r_phys, _PHYS_MIX_MAX_RATIO)
                             continue
                         ratios[(ii, jj)] = r_phys
                         n_phys += 1
@@ -1264,7 +1271,13 @@ def build_link_prehook(
                         pair_ratio=ratios or None,
                         exclude_pairs={(industries.index(a), industries.index(b))
                                        for a, b in _FEEDSTOCK_PAIRS if a in industries and b in industries},
-                        total_index=_total_idx)
+                        total_index=_total_idx,
+                        smooth_ratio=smooth or None)
+                    if smooth:
+                        logger.info("firm intensity anchor: province=%s year=%s pairs above the cutoff kept "
+                                    "smooth: %s", province, year,
+                                    {f"{industries[i]}:{industries[j]}": round(v[0], 2)
+                                     for (i, j), v in smooth.items()})
                     if _total_idx:
                         logger.info("firm electricity total -> CIMS: province=%s year=%s CIMS non-res index=%.3f "
                                     "scale applied=%s", province, year, list(_total_idx.values())[0],
